@@ -644,5 +644,11 @@ POSITIONAL_FIELD_ORDER = (
     "pp_transport_backend",
     "disaggregation_decode_admission_cap",
     "disaggregation_decode_admission_max_wait_ms",
+    "activation_monitors",
+    "activation_monitor_sidecar_endpoint",
+    "activation_monitor_sidecar_probes",
+    "activation_monitor_sidecar_queue_bytes",
+    "activation_monitor_sidecar_input_scores",
+    "activation_monitor_score_owner",
 )
 # fmt: on
