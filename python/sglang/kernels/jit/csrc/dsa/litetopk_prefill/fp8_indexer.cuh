@@ -92,8 +92,8 @@ struct Fp8IndexerParams {
   const int32_t* __restrict__ ks;      // [rows] first visible key
   const int32_t* __restrict__ ke;      // [rows] one past the last visible key
   const float* __restrict__ kv_scale;  // [keys]
-  uint32_t* __restrict__ block_ready;  // [num_blocks] 1 once the block's thresholds are out (0 between launches)
-  uint32_t* __restrict__ block_done;   // [num_blocks] scan tiles of the block done (0 between launches)
+  uint32_t* __restrict__ block_ready;  // [tail_blocks] 1 once a tail block's thresholds are out (0 between launches)
+  uint32_t* __restrict__ block_done;   // [tail_blocks] scan tiles of a tail block done (0 between launches)
   float* __restrict__ cand_scores;     // [rows, cap]
   int32_t* __restrict__ cand_indices;  // [rows, cap], key - ks[row]
   int32_t* __restrict__ cand_count;    // [rows] number of scores >= T (may exceed cap)
@@ -104,10 +104,12 @@ struct Fp8IndexerParams {
   uint32_t num_keys;
   uint32_t cap;
   uint32_t topk;
-  uint32_t dense_bound;              // rows with at most this many keys take T = -inf
-  uint32_t tail_chunks;              // pieces per block of the last, partial wave (1: whole blocks)
-  uint2* __restrict__ sample_codes;  // [grid][Impl::kCodesPerCta] a block's sample codes between the two passes
-  uint32_t sample_limit[3];          // keys < limit[m] = (num_keys / S_m) * S_m are reachable through kv_strided[m]
+  uint32_t dense_bound;                 // rows with at most this many keys take T = -inf
+  uint32_t tail_chunks;                 // pieces per block of the last, partial wave (1: whole blocks)
+  uint2* __restrict__ sample_codes;     // [grid][Impl::kCodesPerCta] a block's sample codes between the two passes
+  uint32_t sample_limit[3];             // keys < limit[m] = (num_keys / S_m) * S_m are reachable through kv_strided[m]
+  int32_t* __restrict__ fallback_rows;  // nullable [>= rows], rows needing exact fallback
+  uint32_t* __restrict__ fallback_state;  // nullable [4]: {fallback_count, ...}
 };
 
 namespace device::fp8_indexer {
@@ -755,17 +757,29 @@ struct Fp8IndexerImpl {
   // A piece's scan is drained: count its tiles; the block's last piece writes the rows' overflow flags and resets the
   // block's workspace for the next launch.
   SGL_DEVICE static void finish_piece(const Fp8IndexerParams& params, uint32_t blk, uint32_t tiles, uint32_t splits) {
+    const uint32_t slot = blk - (params.num_blocks / gridDim.x) * gridDim.x;
     __threadfence();
-    if (atomicAdd(params.block_done + blk, tiles) + tiles != splits) return;
+    if (atomicAdd(params.block_done + slot, tiles) + tiles != splits) return;
     __threadfence();
 #pragma unroll
     for (uint32_t i = 0; i < kBlockQ; ++i) {
       const uint32_t row = blk * kBlockQ + i;
-      if (row < params.num_rows)
-        params.overflow[row] = static_cast<uint32_t>(__ldcg(params.cand_count + row)) > params.cap;
+      if (row < params.num_rows) {
+        const uint32_t c = static_cast<uint32_t>(__ldcg(params.cand_count + row));
+        const bool ovf = c > params.cap;
+        params.overflow[row] = ovf ? 1 : 0;
+        if (params.fallback_rows != nullptr && (ovf || c < params.topk)) {
+          const uint32_t s = min(static_cast<uint32_t>(max(__ldg(params.ks + row), 0)), params.num_keys);
+          const uint32_t e = max(min(static_cast<uint32_t>(max(__ldg(params.ke + row), 0)), params.num_keys), s);
+          if (ovf || c < e - s) {
+            const uint32_t slot_fb = atomicAdd(&params.fallback_state[0], 1u);
+            params.fallback_rows[slot_fb] = static_cast<int32_t>(row);
+          }
+        }
+      }
     }
-    params.block_done[blk] = 0;
-    params.block_ready[blk] = 0;
+    params.block_done[slot] = 0;
+    params.block_ready[slot] = 0;
   }
 
   // One tile half's ballots of the warpgroup's rows into the drain's mask table.
@@ -942,7 +956,7 @@ struct Fp8IndexerImpl {
       } else {
         // A piece: the sample unit of the block published the thresholds.
         if (warp_id == 0 && lane_id == 0) {
-          while (ptx::ld_acquire_gpu(params.block_ready + blk) == 0) {
+          while (ptx::ld_acquire_gpu(params.block_ready + (blk - (params.num_blocks / gridDim.x) * gridDim.x)) == 0) {
             __nanosleep(64);
           }
         }
@@ -1109,9 +1123,18 @@ struct Fp8IndexerImpl {
         const uint32_t row = blk * kBlockQ + row0 + lane_id;
         if (row_owner && row < params.num_rows) {
           const uint32_t c = smem.cnt[row0 + lane_id];
+          const bool ovf = c > params.cap;
           params.cand_count[row] = static_cast<int32_t>(c);
-          params.overflow[row] = c > params.cap ? 1 : 0;
+          params.overflow[row] = ovf ? 1 : 0;
           params.thresholds[row] = select_at(thr, lane_id);
+          if (params.fallback_rows != nullptr && (ovf || c < params.topk)) {
+            const uint32_t s = min(static_cast<uint32_t>(max(__ldg(params.ks + row), 0)), params.num_keys);
+            const uint32_t e = max(min(static_cast<uint32_t>(max(__ldg(params.ke + row), 0)), params.num_keys), s);
+            if (ovf || c < e - s) {
+              const uint32_t slot = atomicAdd(&params.fallback_state[0], 1u);
+              params.fallback_rows[slot] = static_cast<int32_t>(row);
+            }
+          }
         }
       } else if (kind == UnitKind::SAMPLE) {
         // Publish the block: its thresholds and zeroed counters, then the ready flag the pieces wait for.
@@ -1122,7 +1145,8 @@ struct Fp8IndexerImpl {
           __threadfence();
         }
         ptx::bar_sync(BAR_MATH, kNumMathThreads);
-        if (warp_id == 0 && lane_id == 0) ptx::st_release_gpu(params.block_ready + blk, 1);
+        if (warp_id == 0 && lane_id == 0)
+          ptx::st_release_gpu(params.block_ready + (blk - (params.num_blocks / gridDim.x) * gridDim.x), 1);
       } else {
         ptx::mbar_wait_parity(&smem.drain_done, drain_phase);
         drain_phase ^= 1;
@@ -1335,6 +1359,8 @@ struct Fp8IndexerKernel {
       tvm::ffi::TensorView cand_count,
       tvm::ffi::TensorView thresholds,
       tvm::ffi::TensorView overflow,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_state,
       int64_t topk,
       int64_t dense_bound,
       int64_t num_ctas,
@@ -1385,6 +1411,19 @@ struct Fp8IndexerKernel {
         .with_dtype<fp32_t>()
         .with_device(device_)
         .verify(thresholds);
+    CHECK_HOST(fallback_rows.has_value() == fallback_state.has_value())
+        << "fallback_rows and fallback_state must be provided together";
+    if (fallback_rows.has_value()) {
+      TensorMatcher({-1})  // fallback_rows
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_rows.value());
+      TensorMatcher({4})  // fallback_state
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_state.value());
+      CHECK_HOST(fallback_rows.value().size(0) >= R.unwrap()) << "fallback_rows too small";
+    }
 
     const int64_t num_rows = R.unwrap();
     const int64_t num_keys = K.unwrap();
@@ -1443,9 +1482,6 @@ struct Fp8IndexerKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(workspace);
-    CHECK_HOST(W.unwrap() >= 2 * int64_t{num_blocks}) << "workspace of " << W.unwrap() << " < 2 x " << num_blocks;
-    params.block_ready = static_cast<uint32_t*>(workspace.data_ptr());
-    params.block_done = params.block_ready + num_blocks;
     auto C = SymbolicSize{"sample_codes"};
     TensorMatcher({C})  //
         .with_dtype<int32_t>()
@@ -1458,6 +1494,10 @@ struct Fp8IndexerKernel {
     params.cand_count = static_cast<int32_t*>(cand_count.data_ptr());
     params.thresholds = static_cast<float*>(thresholds.data_ptr());
     params.overflow = static_cast<int32_t*>(overflow.data_ptr());
+    params.fallback_rows =
+        fallback_rows.has_value() ? static_cast<int32_t*>(fallback_rows.value().data_ptr()) : nullptr;
+    params.fallback_state =
+        fallback_state.has_value() ? static_cast<uint32_t*>(fallback_state.value().data_ptr()) : nullptr;
     params.num_rows = static_cast<uint32_t>(num_rows);
     params.num_blocks = num_blocks;
     params.num_keys = static_cast<uint32_t>(num_keys);
@@ -1479,6 +1519,10 @@ struct Fp8IndexerKernel {
     // launch of fewer blocks than CTAs is all tail: its pieces need at most num_blocks * tail_chunks CTAs.
     const uint32_t grid =
         std::min({num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : num_sms, num_sms, num_blocks * params.tail_chunks});
+    const uint32_t tail_blocks = num_blocks % grid;
+    CHECK_HOST(W.unwrap() >= 2 * int64_t{tail_blocks}) << "workspace of " << W.unwrap() << " < 2 x " << tail_blocks;
+    params.block_ready = static_cast<uint32_t*>(workspace.data_ptr());
+    params.block_done = params.block_ready + tail_blocks;
     CHECK_HOST(C.unwrap() >= 2 * int64_t{grid} * Impl::kCodesPerCta) << "sample_codes of " << C.unwrap();
     LaunchKernel(grid, Impl::kNumThreads, device, Impl::kSmemBytes)(kernel, params, tmaps);
   }

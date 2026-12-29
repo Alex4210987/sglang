@@ -1,10 +1,4 @@
-"""Prefill DSA indexer top-k: each candidate indexer paired with the top-k kernel of its slab dtype.
-
-The fp8 indexer emits fp32 candidate scores and pairs with the fp32 top-k; the fp4 indexer emits
-bf16 scores and pairs with the bf16 top-k. Both return the same indices as the dense path's ragged
-top-k transform (``dsv4.topk.topk_transform_ragged_v2``) for the same rows, so a caller can switch
-between them.
-"""
+"""Prefill DSA indexer top-k entrypoints (candidate indexer + top-k + PDL exact fallback)."""
 
 from __future__ import annotations
 
@@ -12,9 +6,11 @@ from typing import Optional
 
 import torch
 
+from .fallback import fp4_indexer_fallback, fp8_indexer_fallback
 from .fp4_indexer import fp4_indexer_candidates
 from .fp8_indexer import fp8_indexer_candidates
 from .topk_candidates import topk_candidates_bf16, topk_candidates_fp32
+from .workspace import get_fallback_state
 
 
 def fp8_indexer_topk(
@@ -29,10 +25,10 @@ def fp8_indexer_topk(
     out_offsets: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Top-``topk`` keys of every row for the fp8 indexer (operands as in
-    :func:`fp8_indexer_candidates`): ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` for the
-    ``topk`` highest-scoring keys ``j`` in ``[ks[r], ke[r])``, unordered, ``-1`` past
-    ``min(topk, ke[r] - ks[r])``. ``out`` is int32 ``[rows, topk]``, ``topk`` in {512, 1024, 2048}.
+    """Exact top-``topk`` keys per row for the FP8 indexer (unordered, ``-1`` past ``ke - ks``).
+
+    ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` as int32 ``[rows, topk]`` for ``topk`` in
+    {512, 1024, 2048}.
     """
     if out is None:
         out = torch.empty(
@@ -40,13 +36,37 @@ def fp8_indexer_topk(
         )
     if q_fp8.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
-    cands = fp8_indexer_candidates(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
+    fb_rows = torch.empty((q_fp8.shape[0],), dtype=torch.int32, device=q_fp8.device)
+    fb_state = get_fallback_state(q_fp8.device)
+    cands = fp8_indexer_candidates(
+        q_fp8,
+        weights,
+        kv_fp8,
+        kv_scale,
+        ks,
+        ke,
+        topk,
+        fallback_rows=fb_rows,
+        fallback_state=fb_state,
+    )
     topk_candidates_fp32(
         cands.scores,
         cands.indices,
         cands.counts,
         cands.thresholds,
         out,
+        out_offsets=out_offsets,
+    )
+    fp8_indexer_fallback(
+        q_fp8,
+        weights,
+        kv_fp8,
+        kv_scale,
+        ks,
+        ke,
+        out,
+        fb_rows,
+        fb_state,
         out_offsets=out_offsets,
     )
     return out
@@ -66,18 +86,29 @@ def fp4_indexer_topk(
     out_offsets: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Top-``topk`` keys of every row for the fp4 indexer (operands as in
-    :func:`fp4_indexer_candidates`), over its bf16 scores: ``out[r]`` holds
-    ``j - ks[r] + out_offsets[r]`` for the ``topk`` highest-scoring keys ``j`` in ``[ks[r], ke[r])``,
-    unordered, ``-1`` past ``min(topk, ke[r] - ks[r])``. ``out`` is int32 ``[rows, topk]``, ``topk``
-    in {512, 1024, 2048}.
+    """Exact top-``topk`` keys per row for the FP4 indexer (unordered, ``-1`` past ``ke - ks``).
+
+    ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` as int32 ``[rows, topk]`` for ``topk`` in
+    {512, 1024, 2048}.
     """
     if out is None:
         out = torch.empty((q_sf.shape[0], topk), dtype=torch.int32, device=q_fp4.device)
     if q_sf.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
+    fb_rows = torch.empty((q_sf.shape[0],), dtype=torch.int32, device=q_fp4.device)
+    fb_state = get_fallback_state(q_fp4.device)
     cands = fp4_indexer_candidates(
-        q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk, max_len=max_len
+        q_fp4,
+        q_sf,
+        weights,
+        kv_fp4,
+        kv_sf,
+        ks,
+        ke,
+        topk,
+        max_len=max_len,
+        fallback_rows=fb_rows,
+        fallback_state=fb_state,
     )
     topk_candidates_bf16(
         cands.scores,
@@ -88,5 +119,18 @@ def fp4_indexer_topk(
         out_offsets=out_offsets,
         layout=cands.layout,
         meta=cands.meta,
+    )
+    fp4_indexer_fallback(
+        q_fp4,
+        q_sf,
+        weights,
+        kv_fp4,
+        kv_sf,
+        ks,
+        ke,
+        out,
+        fb_rows,
+        fb_state,
+        out_offsets=out_offsets,
     )
     return out
