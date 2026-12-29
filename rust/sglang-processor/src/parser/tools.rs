@@ -10,8 +10,8 @@ use dynamo_parsers::{
     ToolCallResponse, ToolCallType, ToolChoice, ToolDefinition, TriggeredTagsConfig,
     try_tool_call_parse_aggregate_finalize,
 };
-use dynamo_parsers_v2::tool_calling::traits::Result as ParseResult;
-use dynamo_parsers_v2::{self as v2, Tool, ToolParseResult, ToolParser, UnifiedParserExt};
+use dynamo_parsers_v2::Tool;
+use dynamo_parsers_v2::ToolParseResult;
 use dynamo_protocols::types::{
     ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
     ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
@@ -23,7 +23,10 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
+pub use crate::tool_call::v2::dynamo_tool_parser_name;
+pub(super) use crate::tool_call::v2::post_tool_terminal_markers;
+use crate::tool_call::v2::{V2Parser, v2_family};
+use crate::tool_call::{ToolDetector, native_tool_detector, tool_call_id};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -61,17 +64,6 @@ fn definition(function: FunctionObject) -> ToolDefinition {
         name: function.name,
         parameters: function.parameters,
         strict: function.strict,
-    }
-}
-
-/// Map SGLang tool-parser aliases onto Dynamo's tool-parser names.
-pub fn dynamo_tool_parser_name(parser: &str) -> &str {
-    match parser {
-        "llama3" => "llama3_json",
-        "qwen" => "qwen25",
-        "glm" => "glm47",
-        "minimax-m2" => "minimax_m2",
-        other => other,
     }
 }
 
@@ -182,15 +174,6 @@ pub fn tool_constraint(
     Ok(Some(ToolConstraint::JsonSchema(schema.to_string())))
 }
 
-/// Special tokens a parser leaves as content after a call; they are dropped.
-pub(super) fn post_tool_terminal_markers(parser: Option<&str>) -> &'static [&'static str] {
-    match parser.map(dynamo_tool_parser_name) {
-        Some("qwen25") => &["<|im_end|>"],
-        Some("glm47") => &["<|user|>", "<|endoftext|>", "<|observation|>"],
-        _ => &[],
-    }
-}
-
 type ChunkStream =
     Pin<Box<dyn Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>>;
 
@@ -206,21 +189,6 @@ fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
             })
         })
         .collect()
-}
-
-// V2's tool-only API takes decoded text, after the independent reasoning split.
-// Harmony needs V1's channel handoff. The Python ports keep their own wire format.
-fn v2_family(parser: &str) -> Option<&'static str> {
-    match dynamo_tool_parser_name(parser) {
-        "glm47" => Some("glm47"),
-        "qwen25" | "hermes" => Some("hermes"),
-        "deepseek_v4" | "deepseek-v4" | "deepseekv4" => Some("deepseek_v4"),
-        "minimax_m2" => Some("minimax_m2"),
-        "minimax_m3" | "minimax-m3" | "minimax_m3_nom" | "minimax-m3-nom" => Some("minimax_m3"),
-        "gemma4" | "gemma-4" => Some("gemma4"),
-        "kimi_k2" => Some("kimi_k2"),
-        _ => None,
-    }
 }
 
 /// The request's choice and the wire format selected by tool_constraint.
@@ -280,85 +248,6 @@ fn v2_tools(tools: impl Iterator<Item = ToolDefinition>) -> Vec<Tool> {
             strict: tool.strict,
         })
         .collect()
-}
-
-enum V2Parser {
-    Native(Box<dyn ToolParser>),
-    Unified(Box<dyn v2::UnifiedParser>, Option<String>),
-}
-
-impl V2Parser {
-    fn new(family: &str, tools: &[Tool], guided: bool) -> ParseResult<Self> {
-        // M3 also consumes <mm:think>. Start in response mode after our reasoning split.
-        if !matches!(family, "minimax_m3" | "hermes") {
-            return v2::create_tool_parser_for_family(family, tools).map(Self::Native);
-        }
-        let mut parser = v2::create_unified_parser_for_family(family, tools)?;
-        parser.initialize_request(v2::UnifiedParserInit {
-            starting_state: v2::UnifiedParserStartingState::Response,
-            // Even a named choice is an array of {name, parameters} in SGLang.
-            // V2's named_tool mode would instead expect a bare arguments object.
-            tool_output_mode: if guided {
-                v2::UnifiedToolOutputMode::GuidedJson { named_tool: None }
-            } else {
-                v2::UnifiedToolOutputMode::Native
-            },
-            invalid_guided_payload: v2::InvalidGuidedPayloadPolicy::RecoverAsText,
-            ..Default::default()
-        })?;
-        Ok(Self::Unified(parser, None))
-    }
-
-    fn parse(&mut self, part: Option<&str>) -> ParseResult<ToolParseResult> {
-        match self {
-            Self::Native(parser) => match part {
-                Some(text) => parser.push(text),
-                None => parser.finish(),
-            },
-            Self::Unified(parser, separator) => {
-                let mut events = match part {
-                    Some(text) => parser.push(text)?,
-                    None => parser.finish()?.events,
-                };
-                // A newline between adjacent envelopes separates calls. Keep it
-                // if the next event is prose or EOF, even across chunk boundaries.
-                for event in &mut events {
-                    match event {
-                        v2::UnifiedParserEvent::ToolCall(call) => {
-                            *separator = call.complete.then(String::new);
-                        }
-                        v2::UnifiedParserEvent::Text(text) => {
-                            if let Some(prefix) = separator {
-                                if text.trim().is_empty() {
-                                    prefix.push_str(text);
-                                    text.clear();
-                                } else {
-                                    text.insert_str(0, prefix);
-                                    *separator = None;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let mut result = ToolParseResult::from_deltas(events);
-                if part.is_none()
-                    && let Some(tail) = separator.take()
-                {
-                    result.normal_text.push_str(&tail);
-                }
-                Ok(result)
-            }
-        }
-    }
-
-    fn id(&self, index: usize) -> String {
-        let id = match self {
-            Self::Native(parser) => parser.tool_call_id(index),
-            Self::Unified(parser, _) => parser.tool_call_id(index),
-        };
-        id.map(str::to_owned).unwrap_or_else(tool_call_id)
-    }
 }
 
 struct ToolStream {
@@ -564,7 +453,7 @@ where
         }));
     }
     let tool_values = tool_values(tools.as_deref());
-    let Some(_) = tool_detector(parser, &tool_values) else {
+    let Some(_) = native_tool_detector(parser, &tool_values) else {
         let parser = dynamo_tool_parser_name(parser).to_owned();
         return Box::pin(apply_tool_calling_jail(
             Some(parser),
@@ -586,7 +475,7 @@ where
         {
             let detector = detectors
                 .entry(choice.index)
-                .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+                .or_insert_with(|| native_tool_detector(&parser, &tool_values).expect("checked"));
             let text = match choice.delta.content.take() {
                 Some(ChatCompletionMessageContent::Text(text)) => text,
                 _ => String::new(),
@@ -667,7 +556,7 @@ impl ToolCallOptions {
                 .collect();
             return Ok((calls, Some(result.normal_text)));
         }
-        let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+        let Some(detector) = native_tool_detector(parser, &tool_values(tools)) else {
             let parser = dynamo_tool_parser_name(parser);
             return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
                 .await

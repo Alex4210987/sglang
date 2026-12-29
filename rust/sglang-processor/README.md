@@ -16,7 +16,7 @@ processor's.
 The `render`, `tokenizer`, `parser`, `mm` and `openai` features (`render`,
 `tokenizer`, `parser`, `mm` are default) gate each component and its Dynamo
 crate, so a host that only renders and tokenizes skips `dynamo-parsers`, and
-an OpenAI-only build can compile `chat_protocol` + `openai` with `--no-default-features --features openai`.
+an OpenAI-only build can compile `chat_protocol` + `openai` with `--no-default-features --features openai` (using synchronous `dynamo-parsers-v2` without `dynamo-parsers` V1 or `dynamo-protocols`).
 
 ```text
 src/
@@ -476,9 +476,10 @@ dynamo_tool_parser_name(sglang_name) -> &str
 reasoning split, and `tools.rs` tool schemas, constraints and call deltas.
 `src/think/models/` and `src/tool_call/models/` list the parser names SGLang
 ports from Python because Dynamo's parsers split them differently; `src/think/`
-is the port of SGLang's `BaseReasoningFormatDetector` they configure and
-`src/tool_call/` of its `BaseFormatDetector`, both free of Dynamo so `openai`
-needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
+is the port of SGLang's `BaseReasoningFormatDetector` they configure,
+`src/tool_call/` is its `BaseFormatDetector` port plus the shared synchronous
+`dynamo-parsers-v2` adapter (`src/tool_call/v2.rs`) reused by both `parser` and
+`openai` without pulling `dynamo-parsers` V1 or `dynamo-protocols`. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/mod.rs` check them against SGLang's `ReasoningParser` and
 `FunctionCallParser`. To port another model, add `think/models/<model>.rs` or
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector

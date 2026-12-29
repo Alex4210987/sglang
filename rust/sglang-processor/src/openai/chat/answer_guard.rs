@@ -246,8 +246,18 @@ impl ToolDetector for AnswerOrToolsDetector {
     }
 
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
+        let mut normal = String::new();
+        let mut calls = Vec::new();
+        for (segment_normal, segment_calls) in self.parse_stream_segments(text, flush) {
+            normal.push_str(&segment_normal);
+            calls.extend(segment_calls);
+        }
+        (normal, calls)
+    }
+
+    fn parse_stream_segments(&mut self, text: &str, flush: bool) -> Vec<Parsed> {
         match self.state {
-            BranchState::Answer => (self.emit_answer_chunk(text, flush), Vec::new()),
+            BranchState::Answer => vec![(self.emit_answer_chunk(text, flush), Vec::new())],
             BranchState::Undecided => {
                 self.buf.push_str(text);
                 match self.guard.starts_as_json_answer(&self.buf) {
@@ -255,9 +265,9 @@ impl ToolDetector for AnswerOrToolsDetector {
                         if flush {
                             let flushed = std::mem::take(&mut self.buf);
                             self.state = BranchState::Answer;
-                            (self.guard.strip_answer_outer_markers(&flushed), Vec::new())
+                            vec![(self.guard.strip_answer_outer_markers(&flushed), Vec::new())]
                         } else {
-                            (String::new(), Vec::new())
+                            Vec::new()
                         }
                     }
                     Some(true) => {
@@ -268,16 +278,16 @@ impl ToolDetector for AnswerOrToolsDetector {
                         } else {
                             &buffered
                         };
-                        (self.emit_answer_chunk(body, flush), Vec::new())
+                        vec![(self.emit_answer_chunk(body, flush), Vec::new())]
                     }
                     Some(false) => {
                         let buffered = std::mem::take(&mut self.buf);
                         self.state = BranchState::Tools;
-                        self.inner.parse_stream(&buffered, flush)
+                        self.inner.parse_stream_segments(&buffered, flush)
                     }
                 }
             }
-            BranchState::Tools => self.inner.parse_stream(text, flush),
+            BranchState::Tools => self.inner.parse_stream_segments(text, flush),
         }
     }
 }
@@ -369,9 +379,12 @@ mod tests {
         let mut normal = String::new();
         let mut calls = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
-            let (chunk_normal, chunk_calls) = detector.parse_stream(chunk, i + 1 == chunks.len());
-            normal.push_str(&chunk_normal);
-            calls.extend(chunk_calls);
+            for (chunk_normal, chunk_calls) in
+                detector.parse_stream_segments(chunk, i + 1 == chunks.len())
+            {
+                normal.push_str(&chunk_normal);
+                calls.extend(chunk_calls);
+            }
         }
         assert_eq!(normal, "  ");
         assert_eq!(calls.len(), 1);

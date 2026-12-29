@@ -8,13 +8,24 @@ use serde_json::Value;
 
 use super::ToolDetector;
 
+/// Whether a `--tool-call-parser` name uses one of SGLang's native ports.
+#[cfg(feature = "openai")]
+pub(crate) fn supports_tool_parser(tool_parser: &str) -> bool {
+    matches!(
+        tool_parser,
+        "kimi_k3" | "qwen3_coder" | "step3p5" | "step5" | "nanbeige"
+    )
+}
+
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
-        // Typed argument values follow the tool schemas.
-        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
+        // Typed argument values follow the tool schemas (`FunctionCallParser.ToolCallParserEnum`).
+        "qwen3_coder" | "step3p5" | "step5" | "nanbeige" => {
+            Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec()))
+        }
         _ => return None,
     })
 }

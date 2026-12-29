@@ -27,7 +27,9 @@ use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupp
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
-use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{
+    ToolCallItem, ToolDetector, supports_tool_parser, tool_call_id, tool_detector,
+};
 mod answer_guard;
 mod tools;
 
@@ -518,7 +520,9 @@ pub fn lower_chat_value(
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
         (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
-            tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
+            if !supports_tool_parser(parser) {
+                return Err(Unsupported("tool_parser"));
+            }
             Some((parser.to_owned(), definitions.clone()))
         }
         _ => None,
@@ -549,6 +553,14 @@ pub fn lower_chat_value(
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
+    }
+    // `serving_chat.py::_continued_tool_call`: Qwen / Qwen3-Coder prefill
+    // recovery injects the continued `<tool_call>` opening before parsing.
+    if request.continue_final_message
+        && tools.as_ref().is_some_and(RequestTools::is_auto)
+        && matches!(tool_call_parser, Some("qwen" | "qwen3_coder"))
+    {
+        return Err(Unsupported("continue_final_message"));
     }
 
     let kwargs = template_kwargs(
@@ -1352,27 +1364,33 @@ impl ChatResponder {
                     None => inner,
                 }
             });
-            let (normal, calls) = detector.parse_stream(&delta, flush);
+            let segments = detector.parse_stream_segments(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            if !normal.is_empty() {
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
-            }
-            for call in calls {
-                self.has_tool_calls.insert(index);
-                let mut tool_call = self.tool_call(call.tool_index, &call);
-                // Python streams an id and name only for a non-empty name.
-                if call.name.is_empty() {
-                    tool_call["id"] = Value::Null;
-                    tool_call["function"]["name"] = Value::Null;
+            for (normal, calls) in segments {
+                if !normal.is_empty() {
+                    let mut chunk =
+                        self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
                 }
-                let calls = json!([tool_call]);
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
+                for call in calls {
+                    self.has_tool_calls.insert(index);
+                    let mut tool_call = self.tool_call(call.tool_index, &call);
+                    // Python streams an id and name only for a non-empty name.
+                    if call.name.is_empty() {
+                        tool_call["id"] = Value::Null;
+                        tool_call["function"]["name"] = Value::Null;
+                    }
+                    let calls = json!([tool_call]);
+                    let mut chunk = self.chunk_json(
+                        index,
+                        self.tool_delta(Value::Null, Some(calls)),
+                        None,
+                        None,
+                    );
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
+                }
             }
         } else if !delta.is_empty() {
             let usage = self.chunk_usage(index);
@@ -2431,6 +2449,182 @@ mod tests {
         .unwrap();
         assert_eq!(lowered.require_reasoning, Some(true));
         assert_eq!(lowered.initial_reasoning_state.as_deref(), Some("closed"));
+    }
+
+    #[test]
+    fn lower_chat_v2_tool_parsers_handle_qwen_and_step_aliases() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}
+                }
+            }
+        }]);
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let frame = |text: &str, finish: Option<&str>| -> GenerateResponse {
+            serde_json::from_value(json!({
+                "text": text,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": finish.map(|t| json!({"type": t})),
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                },
+            }))
+            .unwrap()
+        };
+        let lower = |req: &[u8], parser: &str| {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some(parser.into()),
+                ..Default::default()
+            };
+            lower_chat(
+                req,
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+        };
+
+        // Incremental multi-frame streaming preserves pre-call content -> tool call -> post-call
+        // content order and strips split `<|im_end|>`.
+        let mut sbody = body.clone();
+        sbody["stream"] = json!(true);
+        let (_, mut qwen_resp) = lower(&serde_json::to_vec(&sbody).unwrap(), "qwen").unwrap();
+        let mut qwen_events = qwen_resp
+            .stream_data(Ok(frame(
+                "before <tool_call>\n{\"name\":\"get_weather\",\"arguments\":",
+                None,
+            )))
+            .unwrap();
+        qwen_events.extend(
+            qwen_resp
+                .stream_data(Ok(frame(
+                    "before <tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call> after<|im_",
+                    None,
+                )))
+                .unwrap(),
+        );
+        qwen_events.extend(
+            qwen_resp
+                .stream_data(Ok(frame(
+                    "before <tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call> after<|im_end|>",
+                    Some("stop"),
+                )))
+                .unwrap(),
+        );
+        qwen_events.extend(qwen_resp.stream_end());
+        let kinds: Vec<String> = qwen_events
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(e.strip_prefix("data: ")?).ok())
+            .filter_map(|c| {
+                let d = &c["choices"][0]["delta"];
+                if d.get("role").and_then(Value::as_str).is_some() {
+                    None
+                } else if let Some(calls) = d.get("tool_calls").and_then(Value::as_array) {
+                    Some(format!("call:{}", calls[0]["function"]["name"].as_str()?))
+                } else if let Some(text) = d.get("content").and_then(Value::as_str) {
+                    Some(format!("text:{text}"))
+                } else {
+                    c["choices"][0]["finish_reason"]
+                        .as_str()
+                        .map(|r| format!("finish:{r}"))
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "text:before ",
+                "call:get_weather",
+                "text: after",
+                "finish:tool_calls"
+            ]
+        );
+
+        // `step3p5`, `step5`, and `nanbeige` route through `Qwen3CoderDetector` end-to-end.
+        let xml_call = "<tool_call><function=get_weather><parameter=city>Paris</parameter><parameter=days>3</parameter></function></tool_call>";
+        for parser in ["step3p5", "step5", "nanbeige"] {
+            let (_, responder) = lower(&bytes, parser).unwrap();
+            let reply = responder
+                .unary(vec![frame(xml_call, Some("stop"))])
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+            let args: Value = serde_json::from_str(
+                parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(args, json!({"city": "Paris", "days": 3}), "{parser}");
+        }
+
+        // Forced/strict/answer-or-tools choices stay declined for V2 & Qwen3-Coder parsers.
+        for parser in ["qwen", "hermes", "step3p5"] {
+            for mut req in [
+                json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": "required"}),
+                json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+                json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "response_format": {"type": "json_object"}}),
+            ] {
+                assert!(
+                    lower(&serde_json::to_vec(&req).unwrap(), parser).is_err(),
+                    "{parser} {req}"
+                );
+                req["tools"][0]["function"]["strict"] = json!(true);
+                req["tool_choice"] = json!("auto");
+                req.as_object_mut().unwrap().remove("response_format");
+                assert!(
+                    lower(&serde_json::to_vec(&req).unwrap(), parser).is_err(),
+                    "{parser} strict"
+                );
+            }
+        }
+
+        // `continue_final_message` (explicit or `prefix: true`) declines with auto tools for
+        // `qwen` and `qwen3_coder`, but passes when `tool_choice` is `"none"`.
+        for parser in ["qwen", "qwen3_coder"] {
+            for cont_req in [
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>"}],
+                    "continue_final_message": true,
+                    "tools": tools,
+                }),
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>", "prefix": true}],
+                    "tools": tools,
+                }),
+            ] {
+                assert_eq!(
+                    lower(&serde_json::to_vec(&cont_req).unwrap(), parser).err(),
+                    Some(Unsupported("continue_final_message")),
+                    "{parser}"
+                );
+            }
+            let none_req = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hi"}],
+                "continue_final_message": true,
+                "tools": tools,
+                "tool_choice": "none",
+            });
+            assert!(
+                lower(&serde_json::to_vec(&none_req).unwrap(), parser).is_ok(),
+                "{parser}"
+            );
+        }
     }
 
     #[test]
