@@ -1807,8 +1807,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=entry.fill_len,
                     metadata_buffer_preassigned=True,
                 )
-            # The publish recorded the rows' transfer: the hold has done its part.
-            storage.end_receive_hold(entry.decode_req.req)
+            # If the send is held for an async readback, the hold stays until
+            # held_receive_args records the transfer at send time.
+            if entry.decode_req.pending_receive is None:
+                storage.end_receive_hold(entry.decode_req.req)
             # The publish counted it again; the transfer queue has held it since.
             self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
@@ -1822,6 +1824,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         total_prefix_len: int,
         seq_len: int,
         mamba_on_device: bool = False,
+        swa_on_device: bool = False,
     ) -> List:
         """One transfer payload per registered state entry: the rows of req
         that prefill writes past total_prefix_len, up to seq_len. The KV
@@ -1850,7 +1853,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
             )
-            return resume.unit_ids.cpu().numpy()
+            return resume.unit_ids if swa_on_device else resume.unit_ids.cpu().numpy()
 
         def _full_kv_pages_payload():
             kv_indices_full = self.req_to_token_pool.req_to_token[
@@ -2007,20 +2010,38 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         seq_len = fill_len
 
         state_types = self.kv_manager.kv_args.state_types
-        non_blocking_metadata = (
+        non_blocking_state_types = set(state_types) <= {
+            StateType.MAMBA,
+            StateType.SWA,
+        }
+        # Under deferred publish, `_publish_stream` is gated behind `entry.allocated`
+        # (which follows an in-flight forward whenever pages were reused). A blocking
+        # `.cpu()` readback on `_publish_stream` stalls the scheduler CPU thread for
+        # the full forward duration; async pinned D2H + `readback_ready` avoids it.
+        deferred_non_blocking = (
+            self._defer_publish
+            and metadata_buffer_preassigned
+            and kv_indices.is_cuda
+            and not self.scheduler.enable_hisparse
+            and non_blocking_state_types
+            and not _is_fake_transfer(decode_req.req)
+        )
+        staging_non_blocking = (
             self.transfer_queue.enable_staging
             and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and not self.scheduler.enable_hisparse
             and torch.cuda.is_available()
-            and set(state_types) <= {StateType.MAMBA}
+            and non_blocking_state_types
             and not _is_fake_transfer(decode_req.req)
         )
+        non_blocking_metadata = deferred_non_blocking or staging_non_blocking
 
         state_indices: Optional[List] = self.state_transfer_payloads(
             decode_req.req,
             total_prefix_len=total_prefix_len,
             seq_len=seq_len,
             mamba_on_device=non_blocking_metadata,
+            swa_on_device=non_blocking_metadata,
         )
 
         device_page_indices = None
@@ -2071,7 +2092,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req,
                 total_prefix_len=total_prefix_len,
                 seq_len=seq_len,
-                mamba_on_device=non_blocking_metadata,
+                mamba_on_device=False,
+                swa_on_device=False,
             )
 
         reset_state = None
@@ -2190,21 +2212,39 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if non_blocking:
 
             def to_host(indices):
+                if isinstance(indices, np.ndarray):
+                    return indices
                 host = torch.empty(indices.shape, dtype=indices.dtype, pin_memory=True)
                 host.copy_(indices, non_blocking=True)
                 return host.numpy()
 
-            # The receive is recorded by the device ids: the host copies are
-            # read only once the readback is done.
-            device_pages = (kv_indices[::page_size] // page_size).int()
+            def to_host_payload(payload):
+                if payload is None:
+                    return None
+                if isinstance(payload, list):
+                    return [to_host(indices) for indices in payload]
+                return to_host(payload)
+
+            # Copy device page and state ids into pinned host memory
+            # asynchronously; the receive is recorded with those host ids once
+            # the send goes out in `held_receive_args`.
+            device_pages = self._transfer_page_indices_on_device(
+                decode_req, kv_indices, page_size
+            )
             device_state_indices = state_indices
             page_indices = to_host(device_pages)
-            state_indices = [
-                [to_host(indices) for indices in payload] for payload in state_indices
-            ]
+            state_indices = (
+                [to_host_payload(payload) for payload in state_indices]
+                if state_indices is not None
+                else None
+            )
             # Fence both the D2H and the prior forward before exposing reused pages.
+            # Under deferred publish, `_publish_stream` already waited on
+            # `entry.allocated` (or `current_stream` on move_epoch), ordering this
+            # readback behind the forward that could still read reused pages without
+            # gating on a later iteration's forward.
             device_module = self.scheduler.device_module
-            if get_schedule().launches_before_result:
+            if get_schedule().launches_before_result and not self._defer_publish:
                 forward_done = device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
                 device_module.current_stream().wait_event(forward_done)
@@ -2229,14 +2269,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # given, and prefill's RDMA follows no stream: send once it is done.
             ready = self.scheduler.device_module.Event()
             ready.record(stream=self.scheduler.forward_stream)
-        if held and receive_rows is not None and refresh is not None:
+        if (
+            ready is not None
+            and to_device
+            and receive_rows is not None
+            and refresh is not None
+        ):
             storage = self._storage()
-            storage.hold_receive_rows(
-                decode_req.req,
-                token_start=receive_rows[0],
-                token_end=receive_rows[1],
-                signal=ready,
-            )
+            # Deferred publishes already took the receive hold at allocation.
+            if not metadata_buffer_preassigned:
+                storage.hold_receive_rows(
+                    decode_req.req,
+                    token_start=receive_rows[0],
+                    token_end=receive_rows[1],
+                    signal=ready,
+                )
             decode_req.pending_receive = _PendingReceive(
                 move_epoch=storage.move_epoch(), page_size=page_size, refresh=refresh
             )
@@ -2438,6 +2485,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> np.ndarray:
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
+
+    def _transfer_page_indices_on_device(
+        self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
+    ) -> torch.Tensor | np.ndarray:
+        """Device-side int32 page ids for non-blocking pinned readback, or
+        host page ids when a subclass overrides ``_transfer_page_indices``."""
+        if (
+            type(self)._transfer_page_indices
+            is DecodePreallocQueue._transfer_page_indices
+            and "_transfer_page_indices" not in self.__dict__
+        ):
+            return (kv_indices[::page_size] // page_size).int()
+        return self._transfer_page_indices(decode_req, kv_indices, page_size)
 
     def _reset_window_floors(self, req: Req) -> None:
         for window in (self.draft_kv_ring, self.corrector_context):
