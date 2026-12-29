@@ -37,7 +37,6 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
-    eagle_worker_common,
     eagle_worker_v2,
     spec_utils,
 )
@@ -478,6 +477,8 @@ class TestPostVerifyGraphs(CustomTestCase):
     def test_a_replayed_round_selects_the_accepted_activation_monitor_rows(self):
         """When the post-verify graphs replay a round, activation monitor rows from the
         verify forward follow the accepted path."""
+        from sglang.srt.speculative import eagle_worker_common
+
         accept_index = torch.tensor([[0, 2, -1]])
         graphs = MagicMock()
         graphs.run.return_value = (None, None, accept_index, None, None, None)
