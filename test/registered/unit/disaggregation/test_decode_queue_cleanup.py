@@ -382,9 +382,9 @@ class _HoldingStorage:
         return ()
 
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
-        assert not isinstance(
-            pages, torch.Tensor
-        ), "record_network_transfer expects host page ids"
+        assert not isinstance(pages, torch.Tensor), (
+            "record_network_transfer expects host page ids"
+        )
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
 
